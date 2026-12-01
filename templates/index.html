@@ -343,8 +343,13 @@
       <form method="dialog" class="dialog__form">
         <h2 class="dialog__title" id="deleteTitle">Delete this search?</h2>
         <p class="dialog__text" id="deleteText"></p>
+        <div class="field dialog__field" id="fieldDeletePassword" hidden>
+          <label class="field__label" for="deletePassword">Password</label>
+          <input class="input" type="password" id="deletePassword" autocomplete="off" aria-describedby="deletePasswordError" />
+          <p class="field__error" id="deletePasswordError" role="alert" hidden></p>
+        </div>
         <div class="dialog__actions">
-          <button class="btn" value="cancel" type="submit" id="cancelDialog">Keep it</button>
+          <button class="btn" type="button" id="cancelDialog">Keep it</button>
           <button class="btn btn--danger" value="delete" type="submit" id="confirmDelete">Delete search</button>
         </div>
       </form>

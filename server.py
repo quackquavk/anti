@@ -13,6 +13,7 @@ import re
 import io
 import csv
 import gzip
+import hmac
 
 from scraper.gmaps_runner import GmapsRunner
 from scraper.normalize import CSV_COLUMNS
@@ -36,6 +37,9 @@ active_jobs = {}
 # to death.
 MAX_CONCURRENT_JOBS = max(1, int(os.getenv("MAX_CONCURRENT_JOBS", "2")))
 job_slots = threading.BoundedSemaphore(MAX_CONCURRENT_JOBS)
+
+# Unset means nobody can delete: the site is public, so it fails closed.
+DELETE_PASSWORD = os.getenv("DELETE_PASSWORD", "")
 
 MAX_TOTAL = 10000
 RESULTS_PAGE_SIZE = 100
@@ -721,7 +725,15 @@ def export_job_csv(job_id):
 
 @app.route("/api/jobs/<job_id>", methods=["DELETE"])
 def delete_job(job_id):
-    """Delete a job."""
+    """Delete a job. Needs the delete password in the JSON body."""
+    if not DELETE_PASSWORD:
+        return jsonify({"error": "Deleting is not set up on this server."}), 503
+    body = request.get_json(silent=True)
+    given = body.get("password") if isinstance(body, dict) else None
+    if not isinstance(given, str) or not hmac.compare_digest(
+        given.encode("utf-8", "surrogatepass"), DELETE_PASSWORD.encode("utf-8")
+    ):
+        return jsonify({"error": "That password is not right."}), 403
     try:
         result = jobs_collection.delete_one({"_id": ObjectId(job_id)})
         if result.deleted_count == 0:

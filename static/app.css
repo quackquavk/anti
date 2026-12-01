@@ -2069,6 +2069,10 @@ tr.is-new {
   color: var(--text-2);
 }
 
+.dialog__field {
+  margin-top: var(--s-4);
+}
+
 .dialog__actions {
   display: flex;
   justify-content: flex-end;

@@ -38,8 +38,8 @@
     restoreY: null, // scroll position to return to once the rows are in
   };
 
-  // Deleted in the page but not yet on the server: the Undo window.
-  const pendingDeletes = new Map();
+  // A list request already in flight may still answer with a deleted search.
+  const deletedIds = new Set();
 
   const cache = { list: "", table: "", rows: "", log: "", suggestions: "" };
   let pollTimer = null;
@@ -149,9 +149,7 @@
     return data;
   }
 
-  // onGone runs when the message leaves without its action being used.
-  function toast(message, action, onGone) {
-    let used = false;
+  function toast(message, action) {
     let gone = false;
     const el = document.createElement("div");
     el.className = "toast";
@@ -164,7 +162,6 @@
       btn.className = "toast__action";
       btn.textContent = action.label;
       btn.addEventListener("click", () => {
-        used = true;
         action.run();
         dismiss();
       });
@@ -197,7 +194,6 @@
       if (gone) return;
       gone = true;
       clearTimeout(timer);
-      if (!used && onGone) onGone();
       el.classList.add("is-leaving");
       setTimeout(() => el.remove(), 220);
     }
@@ -330,7 +326,7 @@
     const asked = state.listLimit;
     let jobs = await api(`/api/jobs?limit=${asked + 1}`);
     state.hasOlder = jobs.length > asked;
-    jobs = jobs.slice(0, asked).filter((j) => !pendingDeletes.has(j._id));
+    jobs = jobs.slice(0, asked).filter((j) => !deletedIds.has(j._id));
     for (const job of jobs) {
       const before = state.prevStatus.get(job._id);
       if (before && ACTIVE.has(before) && !ACTIVE.has(job.status)) announceFinished(job);
@@ -851,7 +847,7 @@
   let detailSeq = 0;
 
   async function refreshDetail(force) {
-    if (state.route.name !== "search" || pendingDeletes.has(state.route.id)) return;
+    if (state.route.name !== "search") return;
     if (!force && (detailBusy || (state.job && !ACTIVE.has(state.job.status)))) return;
 
     const id = state.route.id;
@@ -994,28 +990,73 @@
   });
 
   // One confirmation dialog for the two things that cannot be taken back.
+  // With `password`, run gets what was typed and the dialog stays open until
+  // run succeeds; an error it throws is shown under the field.
   const confirmDialog = $("deleteDialog");
   let onConfirm = null;
+  let confirmBusy = false;
 
-  function confirmAction({ title, text, confirmLabel, cancelLabel }, run) {
+  function confirmAction({ title, text, confirmLabel, cancelLabel, password }, run) {
     $("deleteTitle").textContent = title;
     $("deleteText").textContent = text;
     $("confirmDelete").textContent = confirmLabel;
     $("cancelDialog").textContent = cancelLabel;
+    $("fieldDeletePassword").hidden = !password;
+    $("deletePassword").value = "";
+    passwordError("");
     onConfirm = run;
-    confirmDialog.returnValue = "";
     confirmDialog.showModal();
   }
 
-  confirmDialog.addEventListener("close", () => {
-    const run = onConfirm;
-    onConfirm = null;
-    if (confirmDialog.returnValue === "delete" && run) run();
+  function passwordError(message) {
+    $("fieldDeletePassword").classList.toggle("has-error", Boolean(message));
+    $("deletePassword").setAttribute("aria-invalid", String(Boolean(message)));
+    $("deletePasswordError").textContent = message;
+    $("deletePasswordError").hidden = !message;
+  }
+
+  confirmDialog.addEventListener("submit", async (e) => {
+    e.preventDefault();
+    if (confirmBusy) return;
+    if ($("fieldDeletePassword").hidden) {
+      confirmDialog.close();
+      onConfirm();
+      return;
+    }
+    const typed = $("deletePassword").value;
+    if (!typed) {
+      passwordError("Enter the password to delete this search.");
+      $("deletePassword").focus();
+      return;
+    }
+    confirmBusy = true;
+    $("confirmDelete").disabled = true;
+    passwordError("");
+    try {
+      await onConfirm(typed);
+      confirmDialog.close();
+    } catch (err) {
+      passwordError(
+        err.status === 403 || err.status === 503
+          ? err.message
+          : "We could not delete this search. Check your connection and try again."
+      );
+      $("deletePassword").select();
+    } finally {
+      confirmBusy = false;
+      $("confirmDelete").disabled = false;
+    }
   });
+
+  // Once the request is out, the dialog waits for its answer.
+  const cancelConfirm = () => !confirmBusy && confirmDialog.close();
+  $("cancelDialog").addEventListener("click", cancelConfirm);
+  confirmDialog.addEventListener("cancel", (e) => confirmBusy && e.preventDefault());
+  confirmDialog.addEventListener("close", () => ($("deletePassword").value = ""));
 
   // Click on the backdrop closes the dialog, like every native sheet.
   confirmDialog.addEventListener("click", (e) => {
-    if (e.target === confirmDialog) confirmDialog.close("cancel");
+    if (e.target === confirmDialog) cancelConfirm();
   });
 
   $("stopBtn").addEventListener("click", () => {
@@ -1059,59 +1100,39 @@
 
   $("againBtn").addEventListener("click", () => state.job && searchAgain(state.job));
 
-  // Deleting a finished search needs no question: it leaves the list at once
-  // and Undo brings it back. The server is only told once the message goes.
-  // A running search still asks, because deleting it also stops it.
   $("deleteBtn").addEventListener("click", () => {
     const job = state.job;
     if (!job) return;
-    if (!ACTIVE.has(job.status)) {
-      pendingDeletes.set(job._id, job);
-      hideJob(job);
-      toast(`Deleted “${titleOf(job)}”.`, { label: "Undo", run: () => undoDelete(job) }, () => commitDelete(job));
-      return;
-    }
-    const n = (job.results_count || 0);
+    const n = job.results_count || 0;
+    const what = n ? `its list of ${businesses(n)}` : "it";
     confirmAction(
       {
         title: "Delete this search?",
-        text: `This search is still ${job.status === "pending" ? "waiting" : "running"}. Deleting it stops it and removes ${n ? `its list of ${businesses(n)}` : "it"} for good.`,
+        text: ACTIVE.has(job.status)
+          ? `This search is still ${job.status === "pending" ? "waiting" : "running"}. Deleting it stops it and removes ${what} for good.`
+          : `This removes ${n ? `“${titleOf(job)}” and ${what}` : `“${titleOf(job)}”`} for good.`,
         confirmLabel: "Delete search",
         cancelLabel: "Keep it",
+        password: true,
       },
-      () => {
-        pendingDeletes.set(job._id, job);
-        hideJob(job);
-        commitDelete(job, true);
-      }
+      (password) => deleteSearch(job, password)
     );
   });
 
-  function hideJob(job) {
+  async function deleteSearch(job, password) {
+    try {
+      await api(`/api/jobs/${job._id}`, {
+        method: "DELETE",
+        headers: { "Content-Type": "application/json" },
+        body: JSON.stringify({ password }),
+      });
+    } catch (err) {
+      if (err.status !== 404) throw err; // 404: someone else already deleted it
+    }
+    deletedIds.add(job._id);
     state.jobs = (state.jobs || []).filter((j) => j._id !== job._id);
     go("#/new");
     renderList();
-  }
-
-  function undoDelete(job) {
-    pendingDeletes.delete(job._id);
-    go(`#/s/${job._id}`);
-    tick();
-  }
-
-  async function commitDelete(job, announce) {
-    if (!pendingDeletes.has(job._id)) return;
-    try {
-      await api(`/api/jobs/${job._id}`, { method: "DELETE" });
-    } catch (err) {
-      if (err.status !== 404) {
-        pendingDeletes.delete(job._id);
-        toast(`We could not delete “${titleOf(job)}”, so it is back in your list.`);
-        tick();
-        return;
-      }
-    }
-    pendingDeletes.delete(job._id);
     state.prevStatus.delete(job._id);
     try {
       sessionStorage.removeItem(viewKey(job._id));
@@ -1119,20 +1140,8 @@
     } catch {
       /* ignore */
     }
-    if (announce) toast("Search deleted.");
+    toast("Search deleted.");
   }
-
-  // Leaving with an Undo still on screen: the delete was asked for, so it goes
-  // through rather than quietly coming back next visit.
-  window.addEventListener("pagehide", () => {
-    for (const id of pendingDeletes.keys()) {
-      try {
-        fetch(`/api/jobs/${id}`, { method: "DELETE", keepalive: true });
-      } catch {
-        /* nothing more to do on the way out */
-      }
-    }
-  });
 
   // --------------------------------------------------------------- the form
 
@@ -1432,13 +1441,6 @@
     state.route = next;
     state.restoreY = null;
     closeSidebar();
-
-    if (next.name === "search" && pendingDeletes.has(next.id)) {
-      state.job = null;
-      showMissing();
-      state.firstRoute = false;
-      return;
-    }
 
     if (next.name === "search") {
       if (changed || !state.job) {
